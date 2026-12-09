@@ -8,7 +8,9 @@ import com.github.luben.zstd.Zstd;
 import dev.architectury.networking.NetworkManager;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
 import net.xmx.velthoric.network.IVxNetPacket;
 import net.xmx.velthoric.network.VxByteBuf;
 import net.xmx.velthoric.core.body.client.VxClientBodyDataContainer;
@@ -33,6 +35,12 @@ import java.nio.ByteBuffer;
  * @author xI-Mx-Ix
  */
 public class S2CUpdateBodyStateBatchPacket implements IVxNetPacket {
+
+    /**
+     * Maximum permitted uncompressed payload size (16 MiB) to guard against
+     * oversized direct buffer allocations from malformed or corrupted Zstd frames.
+     */
+    private static final int MAX_UNCOMPRESSED_SIZE = 16 * 1024 * 1024;
 
     /**
      * ThreadLocal buffer for decompression on the client to avoid repeated allocations.
@@ -99,6 +107,15 @@ public class S2CUpdateBodyStateBatchPacket implements IVxNetPacket {
     public void handle(NetworkManager.PacketContext context) {
         context.queue(() -> {
             try {
+                Player player = context.getPlayer();
+                if (player == null) {
+                    return;
+                }
+                Level level = player.level();
+                if (level == null) {
+                    return;
+                }
+
                 VxClientBodyManager manager = VxClientBodyManager.getInstance();
                 VxClientBodyDataStore store = manager.getStore();
 
@@ -109,15 +126,17 @@ public class S2CUpdateBodyStateBatchPacket implements IVxNetPacket {
                 // Determine required size for the output buffer
                 long uncompressedSize = Zstd.decompressedSize(compressedNio);
 
-                if (Zstd.isError(uncompressedSize)) {
-                    // Corruption or empty payload due to broadcast issue
+                if (Zstd.isError(uncompressedSize) || uncompressedSize <= 0 || uncompressedSize > MAX_UNCOMPRESSED_SIZE) {
+                    // Corruption, empty payload, or size outside safe bounds
                     return;
                 }
 
+                int expectedSize = (int) uncompressedSize;
+
                 // Acquire and resize thread-local buffer if necessary
                 ByteBuffer targetBuf = DECOMPRESSION_BUFFER.get();
-                if (targetBuf.capacity() < uncompressedSize) {
-                    targetBuf = ByteBuffer.allocateDirect((int) uncompressedSize);
+                if (targetBuf.capacity() < expectedSize) {
+                    targetBuf = ByteBuffer.allocateDirect(expectedSize);
                     DECOMPRESSION_BUFFER.set(targetBuf);
                 }
 
@@ -126,11 +145,14 @@ public class S2CUpdateBodyStateBatchPacket implements IVxNetPacket {
 
                 // 2. Decompress (Direct Memory -> Direct Memory)
                 // Writes the raw physics data directly into the reusable buffer
-                Zstd.decompressDirectByteBuffer(targetBuf, 0, (int) uncompressedSize, compressedNio, 0, compressedNio.remaining());
+                long decompressed = Zstd.decompressDirectByteBuffer(targetBuf, 0, expectedSize, compressedNio, 0, compressedNio.remaining());
+                if (Zstd.isError(decompressed) || decompressed != expectedSize) {
+                    return;
+                }
 
-                // Set the limit to the actual data size so the wrapped ByteBuf behaves correctly
+                // Set the limit to the actual decompressed data size so the wrapped ByteBuf behaves correctly
                 targetBuf.position(0);
-                targetBuf.limit((int) uncompressedSize);
+                targetBuf.limit((int) decompressed);
 
                 // 3. Read directly from the decompressed buffer
                 // Wrapping it in a ByteBuf allows easy reading of primitives without manual offsets
@@ -142,7 +164,7 @@ public class S2CUpdateBodyStateBatchPacket implements IVxNetPacket {
 
                 ChunkPos cp = new ChunkPos(chunkPosLong);
                 double baseX = cp.getMinBlockX();
-                double baseY = context.getPlayer().level().getMinBuildHeight();
+                double baseY = level.getMinBuildHeight();
                 double baseZ = cp.getMinBlockZ();
 
                 // Feed clock sync sample
